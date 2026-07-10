@@ -11,7 +11,7 @@ if curl -s http://localhost:8088/health > /dev/null 2>&1; then
   log "SearXNG is already running."
 else
   log "Starting SearXNG container..."
-  if ! docker compose up -d 2>&1; then
+  if ! docker compose up -d >&2; then
     log "Warning: Failed to start SearXNG via Docker."
     log "Start manually with: docker compose up -d"
   fi

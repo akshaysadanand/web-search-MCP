@@ -303,6 +303,7 @@ class WebScrapeServer:
                 return [TextContent(type="text", text="\n".join(output_parts))]
 
             elif name == "searxng_search":
+                await asyncio.sleep(2)  # Throttle searches to prevent upstream rate limiting
                 result = await self.search_searxng(arguments)
                 return [TextContent(type="text", text=result)]
 

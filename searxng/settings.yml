@@ -69,11 +69,11 @@ search:
   suspended_times:
     # Engine suspension time after error (in seconds; set to 0 to disable)
     # For error "Access denied" and "HTTP error [402, 403]"
-    SearxEngineAccessDenied: 180
+    SearxEngineAccessDenied: 30
     # For error "CAPTCHA"
-    SearxEngineCaptcha: 3600
+    SearxEngineCaptcha: 30
     # For error "Too many request" and "HTTP error 429"
-    SearxEngineTooManyRequests: 180
+    SearxEngineTooManyRequests: 30
     # Cloudflare CAPTCHA
     cf_SearxEngineCaptcha: 1296000
     cf_SearxEngineAccessDenied: 86400
