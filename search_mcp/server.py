@@ -3,6 +3,7 @@
 
 import asyncio
 import argparse
+import time
 from typing import Any
 
 import httpx
@@ -17,37 +18,53 @@ class WebScrapeServer:
 
     def __init__(self):
         self.server = Server("web-search-mcp")
+        self._playwright = None
         self.browser: Browser | None = None
+        self._context = None
         self._page_pool: list[Page] = []
         self._max_pages = 2
+        self._last_activity: float = 0
+        self._idle_timeout = 300  # 5 minutes
+        self._idle_watcher_task = None
+
+    async def _ensure_browser(self) -> None:
+        """Lazily launch browser + context on first use."""
+        if self.browser is None or not self.browser.is_connected():
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
+            self.browser = await self._playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+            )
+            self._context = await self.browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                ),
+                viewport={"width": 1920, "height": 1080},
+            )
+            self._context.set_default_timeout(30000)
+        self._last_activity = time.monotonic()
 
     async def get_page(self) -> Page:
         """Get or create a page for browser operations."""
-        if self.browser is None:
-            raise RuntimeError("Browser not initialized")
-
+        await self._ensure_browser()
         if self._page_pool:
             return self._page_pool.pop()
+        return await self._context.new_page()
 
-        context = await self.browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/120.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1920, "height": 1080},
-        )
-        context.set_default_timeout(30000)
-        page = await context.new_page()
-        return page
-
-    def release_page(self, page: Page) -> None:
-        """Release a page back to the pool."""
+    async def release_page(self, page: Page) -> None:
+        """Release a page back to the pool — close excess pages properly."""
         if len(self._page_pool) < self._max_pages:
+            try:
+                await page.goto("about:blank")
+            except Exception:
+                pass
             self._page_pool.append(page)
         else:
             try:
-                asyncio.get_event_loop().run_until_complete(page.close())
+                await page.close()
             except Exception:
                 pass
 
@@ -116,7 +133,7 @@ class WebScrapeServer:
                 "links": link_list,
             }
         finally:
-            self.release_page(page)
+            await self.release_page(page)
 
     async def search_searxng(self, arguments: dict) -> str:
         """Search using a self-hosted SearXNG instance via its JSON API."""
@@ -314,30 +331,58 @@ class WebScrapeServer:
             error_msg = f"Error executing '{name}': {str(e)}"
             return [TextContent(type="text", text=error_msg)]
 
+    async def _idle_watcher(self):
+        """Background task: close browser after idle timeout."""
+        while True:
+            await asyncio.sleep(60)
+            if (self.browser and self.browser.is_connected()
+                    and self._last_activity
+                    and time.monotonic() - self._last_activity > self._idle_timeout):
+                await self._shutdown_browser()
+
+    async def _shutdown_browser(self):
+        """Close browser, context, and all pages."""
+        self._page_pool.clear()
+        if self._context:
+            try:
+                await self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self.browser:
+            try:
+                await self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+
     async def run(self):
         """Run the MCP server."""
-        pm = await async_playwright().start()
-        try:
-            self.browser = await pm.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                ],
-            )
+        # Register tools using class methods
+        self.server.list_tools()(self.handle_list_tools)
+        self.server.call_tool()(self.handle_call_tool)
 
-            # Register tools using class methods
-            self.server.list_tools()(self.handle_list_tools)
-            self.server.call_tool()(self.handle_call_tool)
+        async with stdio_server() as (read_stream, write_stream):
+            init_options = self.server.create_initialization_options()
 
-            async with stdio_server() as (read_stream, write_stream):
-                init_options = self.server.create_initialization_options()
+            # Start idle watcher in background
+            self._idle_watcher_task = asyncio.create_task(self._idle_watcher())
+
+            try:
                 await self.server.run(read_stream, write_stream, init_options)
-
-        finally:
-            if self.browser:
-                await self.browser.close()
+            finally:
+                if self._idle_watcher_task:
+                    self._idle_watcher_task.cancel()
+                    try:
+                        await self._idle_watcher_task
+                    except asyncio.CancelledError:
+                        pass
+                await self._shutdown_browser()
+                if self._playwright:
+                    try:
+                        await self._playwright.stop()
+                    except Exception:
+                        pass
 
 
 def main():
